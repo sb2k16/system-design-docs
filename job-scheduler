@@ -1,0 +1,163 @@
+System Architecture Document: Distributed Job Scheduler
+1. System Overview & Core Requirements
+This document outlines the architecture for a high-throughput, distributed job scheduling system designed to process up to 10 million delayed and recurring jobs. The design eschews in-memory datastores (like Redis) in favor of a purely database-backed persistence layer combined with optimistic concurrency control, ensuring strict ACID guarantees, simplified operational overhead, and autonomous horizontal scaling.
+
+1.1 Core Requirements
+- High throughput - supports the ingestion and dispatching up to 10 million jobs per day
+- High availability - eliminate single points of failure. 
+- Strict consistency - ensure that there's no double execution of the same jobs
+- Timing accuracy - jobs need to be executed within +-1% of the target execution time. 
+- Resilliency - it should self-heal from network partitions/node crashes without multiple manual intervention
+
+1.2. Functional Requirements
+- Job submission - Users can submit jobs to execute at a specific time or on a recurring schedule
+- Job Management: Users can edit/delete or cancel existing jobs.
+- Execution History - Users should be able to view the executions history of any job
+
+2. Non-functional Requirements
+- Scheduling accuracy - Jobs should be executed close to their expected scheduled target (Tolerance: +/- 1% of actual delay)
+- Reliability and Fault tolerance - jobs should be scheduled and executed exactly once per lifecycle phase, even in the event of node crashes, network outages or downstream capacity limits. 
+- Scalability - system must comfortably handle millions of jobs and behave predictably when subjected to 10x scale
+
+API(s)
+- submitJob(jobPayload, targetTime, recurringRule)
+- getJobHistory(jobId)
+- getAllJobs(filters)
+- updateJob
+- deleteJob
+
+Scale considerations
+
+High-Level design
+1. Web service (API service)
+- accepts the submitJob requests from the client
+- writes the job metadata to the JobsDb table
+
+Database design
+2.1 jobs-definitions table
+- jobId - PK
+- name
+- status
+- scheduledAt
+- createdAt/updatedAt
+GSI - User jobs
+- userId - PK
+2.2 jobs-executions table
+- executionId - PK
+- jobId, payload, status
+- GSI 1 - Jobs history index
+    - jobId - PK
+- GSI 2 - Scheduler poller index
+    - timeBucket#shardId
+    - status#targetTime
+2.3 ShardLease table
+ - shardId (0-4096)
+ - hostId
+ - leaseCounter (optimistic locking)
+ - lastUpdatedAt: (used to detect expiration)
+
+3. Scheduler service
+- multiple instances query the ShardLease table and assign shards to themselves. 
+- each instance queries the jobs-executions table GSI timebucket to query all jobs in the current hour and have time <= now
+
+The ddb query would be like
+- query the partition key for the current hour like 2026-08-30:16 and sort key prefix begins with "PENDING" and the targetTime <= now()
+- every second this query will be executed per shard for a specific time bucket (hourly granularity). We can reduce the number of calls per second by reducing the poll frequency to 15 minutes. We will need to decide on how to filter. 
+Consider two approaches:
+- backward - poller checks the hourly bucket 14:00:00 and filters all jobs that are between [now-15, now] where now is 14:15:00. So, in this case, a job submitted at 14:01:00 will be executed 14 minutes later. 
+- forward - poller checks for jobs in the hourly bucket 14:00:00 and filters all jobs between [now, now+15] where say now is 14:00:00. However, in this case, say if a job comes in at 14:02:00 and needs to be executed at 14:08:00, then, this job will never be executed. In this case, we will need to check the status of the poller and see if the current time window will conver this target time or not. if not, then, it would need to act to update the entry in the jobs execution table and also immediately send the message to the task queue for immediate pickup. In this approach, however, the API layer will need to be coupled with the data plane layer.
+
+
+
+
+
+3. Scheduler Service
+- background poller that periodically scans the JobsDb table to fetch all jobs that are created
+- groups the jobs into in-memory buckets based on scheduled time
+- For each job that needs to be scheduled in the current time slot, it opens a transaction:
+    - calls the data plane api service to submit the job
+    - updates the JobsDb entry job status to "SUBMITTED"
+
+4. Data Plane Service (Execution Engine)
+- receives the sync API call from scheduler and returns immediately with ACK
+- writes to a db 
+- queues the jobs internally
+- once the job succeeds, it calls the Scheduler API to update the status of the job. 
+
+This is a simple job scheduler. This does not work at scale. There are a few bottlenecks:
+- table scan on a large table is extremely slow. 
+- it is possble that the sync calls to the Data plane API would overwhelm the service
+
+Scale considerations:
+- 10 million jobs per day
+
+Deep-dives - Scheduling at scale (10M+ jobs)
+
+handling 10 million jobs per day requires optimizing the write patch, reducing dispatch latency and supporting strict prioritization.
+
+1. Write path - CDC 
+- instead of the API service performing two writes when a new job is submitted, use CDC
+- on CDC, an async worker goes and writes an entry to the jobs execution table with the status as pending/queued. 
+- this will allow the scheduler to pick up this job
+
+Dispatch Alternatives: Redis vs Db polling
+
+Redis Sorted Sets
+
+- A single sorted set cannot scale ot millions of jobs.
+- to distribute the load horizontally, we partition the workload across a number of distinct keys. So, scheduler:zset:100 mod 16384 maps each key to a slot. This naturally distributes the keys across the 16384 slots
+- In each shard, the Score is the target execution time and the value is the jobId. 
+- once a shceduler node knows to query say shard 42, the slot is given from 16384 bu hash(scheduler:zset:042) mode 16384. 
+- Once the slot is identified, it is mapped to the redis host that contains this slot. 
+- In this host, it looks up the sorted set of (scheduler:zset:042) and ignores any other keys
+- Since, all the jobsIds are sorted in this sorted set, it just needs to get all the jobs where target time <= now
+- Redis deletes all the entries once it is sent to the scheduler. 
+- There is an issue here where if the scheduler dies before the jobs are sent to the task queue, then, these set of jobs are lost
+- one option to deal with this is to keep two sorted sets. one pending and the other one active.
+- When the query comes, it looks up hte pending set, adds it to the active set and removes from pending set
+- scheduler receives these jobs, passed to task queue, then, sends an command to redis to delete these messages
+- for recovery sweeper, we can make the Scheduler node poll shard and check the active set. if it finds jobs that are in inflight and has not been removed means the scheduler node crashed. it automatically puts it back to the pending queue.
+
+
+
+Event driven architecture
+- on CDC, an async worker writes an entry to the jobs execution table with status = "QUEUED"
+- pushes this to a Jobs queue
+- Scheduler reads the message from the queue
+- if the job needs to be scheduled in the next 5 minutes, first push the messahe to task queue and then updates the db to "DISPATCHED"
+- however, if the job is scheduled for a later time, it changes the visibility of the message to some X minutes into the future frow now + X. This avoids other scheduler instances to not ghost process the same message.
+- Scheduler leverages the SQS visibility timeouts for distribution. To guard against rare SQS duplicate reads, the scheduler executes an atomic conditional write before processing:
+- Update jobs-executions set status = 'DISPATCHED' where jobId = :id and status = 'PENDING'
+- the scheduler instance that writes that successfully wins the atomic race.
+- For any job that needs to be executed in less than 14 days stays in the Jobs Queue. 
+- Shceduler checks the target time and sets the visibility timeout for the message. if the target time exceeds the max visibility timeout of 12 hours, when this message again becomes visible, it resets to 12 hours again. In this way, we leverage SQS to handle the visibility
+- For jobs that need to be run monthly or any job that needs to be run after 14 days, we need to have a crawler that scans for jobs coming in the 14 days and puts it in the Jobs queue. 
+
+Data Plane Scheduler & Bin-packing Engine
+- data plane scheduler pulls payloads from the Tasks queue and acts as a resource-aware placement engine. Before assigning a job to a worker, it evaluates job metadata (CPU, memory)
+- dedicated ececution where it strictly assigns to an exclusive host
+- Bin-packing - multiple jobs can be packaged on a host
+- Worker host guardrails are done through cgroups isolation. workers execute each task inside strict cgroup containers with hard memory limits
+- Status reporting and feedback - once a job completes or fails, it sends a status payload request to the Data Plane API server. The API server
+ - finall updates the database
+ - posts the message to the jbos Queue
+ - if it fails handling, the API server tries to retry up to max retries. 
+
+Job Cancellation
+ - cancellation flow is triggered when a user cancels a job execution.
+ - Scheduler sees this and updates the job executions table for the exeuctionId to cancelled
+ - Scheduler posts a message to the Tasks queue 
+ - Data Plane API server sees this message and updates the db and also issues to termintate the job on the worker. 
+ - For any other execution messages in the Jobs Queue, once the scheduler sees these messages, it tries to perform an update but it throws the conditional exception, it needs to check if the execution is cancelled or not. if so, then, the message is dropped from the queue.
+ 
+
+
+
+
+
+
+
+
+
+
+
